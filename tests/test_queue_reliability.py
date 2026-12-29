@@ -164,3 +164,20 @@ def test_stats_can_be_read_during_shutdown(monkeypatch):
         await queue.close()
 
     asyncio.run(run())
+
+
+def test_history_uses_admission_order_and_skips_active_jobs():
+    queue = queue_module.JobQueue()
+    queue.MAX_HISTORY = 3
+    status = queue_module.JobStatus
+    for key, state in (("busy", status.RUNNING), ("old", status.DONE),
+                       ("new", status.FAILED), ("last", status.DONE)):
+        queue.jobs[key] = queue_module.Job(job_id=key, url="https://example.com/",
+                                          endpoint="/crawl", created_at=10, status=state)
+    with queue.jobs_lock:
+        queue._evict_if_needed()
+    assert [j.job_id for j in queue.list()] == ["last", "new", "busy"]
+    assert [j.job_id for j in queue.list(status.RUNNING, limit=1)] == ["busy"]
+    assert queue.list(limit=0) == []
+    queue.list(limit=1)[0].status = status.RUNNING
+    assert queue.get("last").status == status.DONE

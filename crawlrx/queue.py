@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from enum import Enum
+from itertools import islice
 from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -261,16 +262,13 @@ class JobQueue:
         """Evict oldest non-active jobs if we exceed MAX_HISTORY."""
         if len(self.jobs) <= self.MAX_HISTORY:
             return
-        sorted_jobs = sorted(self.jobs.values(), key=lambda j: j.created_at)
-        to_remove = len(self.jobs) - self.MAX_HISTORY
-        removed = 0
-        for job in sorted_jobs:
-            if job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING):
-                continue
-            del self.jobs[job.job_id]
-            removed += 1
-            if removed >= to_remove:
-                break
+        # The locked dictionary records admission order even if wall time
+        # rolls back. Collect only victims before changing dictionary size.
+        excess = len(self.jobs) - self.MAX_HISTORY
+        finished = (key for key, job in self.jobs.items()
+                    if job.status in (JobStatus.DONE, JobStatus.FAILED))
+        for key in list(islice(finished, excess)):
+            del self.jobs[key]
 
     def get(self, job_id: str) -> Optional[Job]:
         """Get a job snapshot by ID."""
@@ -280,12 +278,12 @@ class JobQueue:
 
     def list(self, status: Optional[JobStatus] = None, limit: int = 50) -> List[Job]:
         """List jobs, newest first, optionally filtered by status."""
+        if limit <= 0:
+            return []
         with self.jobs_lock:
-            jobs_list = list(self.jobs.values())
-        if status:
-            jobs_list = [j for j in jobs_list if j.status == status]
-        jobs_list.sort(key=lambda j: j.created_at, reverse=True)
-        return [j.model_copy() for j in jobs_list[:limit]]
+            jobs = reversed(self.jobs.values())
+            matches = jobs if status is None else (job for job in jobs if job.status == status)
+            return [job.model_copy() for job in islice(matches, limit)]
 
     def stats(self) -> QueueStats:
         """Get queue statistics."""
