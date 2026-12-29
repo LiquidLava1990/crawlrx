@@ -154,7 +154,13 @@ class UrlGuardMiddleware:
             await _too_large_response()(scope, receive, send)
             return
         # Scan the body whatever its Content-Type claims: frameworks may still parse it.
-        payloads = [_query_payload(scope.get("query_string", b"")), _body_payload(body)]
+        payload = _body_payload(body)
+        if scope.get("path") == "/queue/submit" and isinstance(payload, dict):
+            # The queue operation is a fixed enum. All actual URL fields,
+            # including nested payloads, still go through the normal scan.
+            if payload.get("endpoint") in ("crawl", "/crawl", "scrape", "/scrape", "batch", "/batch"):
+                del payload["endpoint"]
+        payloads = [_query_payload(scope.get("query_string", b"")), payload]
         unsafe = await asyncio.to_thread(find_unsafe_url, payloads)
         if unsafe is not None:
             await _blocked_response(unsafe)(scope, receive, send)

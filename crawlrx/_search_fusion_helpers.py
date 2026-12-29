@@ -57,12 +57,17 @@ _FRESHNESS_FALLBACK: float = 0.2
 def normalize_url(url: str) -> str:
     """Strip trailing slash, lowercase scheme + host."""
     try:
-        parsed = urllib.parse.urlparse(url)
+        parsed = urllib.parse.urlsplit(url.strip())
+        port = parsed.port
     except (ValueError, TypeError) as exc:
         logger.debug("normalize_url failed: %s", type(exc).__name__)
-        return url.lower().rstrip("/")
+        return url.strip()
     scheme = parsed.scheme.lower()
     host = parsed.hostname.lower() if parsed.hostname else ""
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None and (scheme, port) not in {("https", 443), ("http", 80)}:
+        host = f"{host}:{port}"
     path = parsed.path.rstrip("/")
     if parsed.query:
         return f"{scheme}://{host}{path}?{parsed.query}"
@@ -90,12 +95,23 @@ def parse_date(date_str: Optional[str]) -> Optional[datetime]:
     if not date_str:
         return None
     cleaned = date_str.strip()
+    if len(cleaned) >= 10 and cleaned[4] == "-":
+        try:
+            stamp = datetime.fromisoformat(cleaned.removesuffix("Z"))
+            if stamp.tzinfo is None:
+                return stamp.replace(tzinfo=timezone.utc)
+            return stamp.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
     for fmt in _DATE_FORMATS:
         try:
             return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
         except ValueError:
             continue
-    return _parse_relative_date(cleaned)
+    try:
+        return _parse_relative_date(cleaned)
+    except (OverflowError, ValueError):
+        return None
 
 
 # ─────────────────────────────────────────────

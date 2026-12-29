@@ -62,13 +62,13 @@ _READABLE_DIV_CLASSES = ("content", "post", "entry")
 def _pick_main_content(soup: "BeautifulSoup") -> Any:
     """Find the most likely article body in a parsed soup."""
     for tag_name in _READABLE_MAIN_SELECTORS:
-        found = soup.find(tag_name)
-        if found is not None:
-            return found
+        for found in soup.find_all(tag_name):
+            if next(found.stripped_strings, None):
+                return found
     for cls in _READABLE_DIV_CLASSES:
-        found = soup.find("div", class_=cls)
-        if found is not None:
-            return found
+        for found in soup.find_all("div", class_=cls):
+            if next(found.stripped_strings, None):
+                return found
     return soup.body
 
 

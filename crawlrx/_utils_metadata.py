@@ -35,6 +35,13 @@ _METADATA_INITIAL: Dict[str, Any] = {
 _METADATA_ABSOLUTISE_KEYS = ("canonical", "og_url", "og_image")
 
 
+def _resolve_link(base: str, value: str) -> str | None:
+    try:
+        return urljoin(base, value)
+    except ValueError:
+        return None
+
+
 def _assign_metadata_value(
     metadata: Dict[str, Any],
     key: str,
@@ -43,14 +50,14 @@ def _assign_metadata_value(
 ) -> None:
     """Assign one metadata field from a parsed BS4 element."""
     if key == "title":
-        metadata[key] = elem.get_text(strip=True)
+        metadata[key] = elem.get("content")
         return
     if key == "canonical":
         metadata[key] = elem.get("href")
         return
     if key == "favicon":
         href = elem.get("href")
-        metadata[key] = urljoin(base_url, href) if href else None
+        metadata[key] = _resolve_link(base_url, href) if href else None
         return
     metadata[key] = elem.get("content")
 
@@ -85,7 +92,7 @@ def _absolutise_metadata_urls(metadata: Dict[str, Any], base_url: str) -> None:
     for key in _METADATA_ABSOLUTISE_KEYS:
         value = metadata.get(key)
         if value:
-            metadata[key] = urljoin(base_url, value)
+            metadata[key] = _resolve_link(base_url, value)
 
 
 def extract_metadata(html: str, base_url: str) -> Dict[str, Any]:
@@ -94,6 +101,9 @@ def extract_metadata(html: str, base_url: str) -> Dict[str, Any]:
         return {}
     soup = BeautifulSoup(html, "html.parser")
     metadata: Dict[str, Any] = dict(_METADATA_INITIAL)
+    base = soup.find("base", href=True)
+    if base:
+        base_url = _resolve_link(base_url, base["href"]) or base_url
     _populate_metadata_meta_tags(metadata, soup, base_url)
     _backfill_title(metadata, soup)
     _absolutise_metadata_urls(metadata, base_url)

@@ -1,0 +1,11 @@
+FROM mcr.microsoft.com/playwright/python:v1.56.0-noble
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 CRAWLRX_DATA_DIR=/data CRAWLRX_HOME=/data/config CRAWLRX_CAPTCHA_MODE=handoff CRAWLRX_BIND=127.0.0.1
+COPY pyproject.toml ./
+RUN python -c "import tomllib; print(*tomllib.load(open('pyproject.toml','rb'))['project']['dependencies'],sep='\n')" > requirements.txt \
+ && pip install --no-cache-dir -r requirements.txt 'playwright==1.56.*' \
+ && useradd --create-home --uid 10001 crawlrx && mkdir /data && chown crawlrx /data
+COPY crawlrx ./crawlrx
+USER crawlrx
+HEALTHCHECK --interval=30s --timeout=8s --start-period=45s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7337/health',timeout=6).read()"
+CMD ["python","-m","uvicorn","crawlrx.main:app","--host","0.0.0.0","--port","7337"]

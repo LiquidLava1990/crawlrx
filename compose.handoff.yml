@@ -1,0 +1,21 @@
+# Use with docker-compose.yml for a human handoff deployment.
+x-logs: &logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+services:
+  crawlrx:
+    build:
+      context: .
+      dockerfile: Dockerfile.handoff
+    image: crawlrx:handoff-${CRAWLRX_RELEASE:-20261229}
+    init: true
+    logging: *logs
+    environment:
+      CRAWLRX_CAPTCHA_MODE: handoff
+      CRAWLRX_FLARESOLVERR_URL: ""
+  searxng:
+    logging: *logs
+  challenge-gateway:
+    profiles: ["external-gateway"]

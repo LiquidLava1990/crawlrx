@@ -228,7 +228,9 @@ def _coerce_gather_results(
     """Lift ``asyncio.gather(return_exceptions=True)`` output into BatchResults."""
     coerced: List[BatchResult] = []
     for index, result in enumerate(raw_results):
-        if isinstance(result, Exception):
+        if isinstance(result, MemoryError):
+            raise result
+        if isinstance(result, (Exception, asyncio.CancelledError)):
             logger.error(
                 "Unexpected exception for %s (%s): %s",
                 urls[index],
@@ -239,7 +241,7 @@ def _coerce_gather_results(
                 BatchResult(
                     url=urls[index],
                     success=False,
-                    error=f"Unexpected error: {result}",
+                    error=f"Unexpected error: {str(result) or type(result).__name__}",
                     elapsed_ms=0,
                 )
             )

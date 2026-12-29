@@ -453,7 +453,7 @@ async def lifespan(app: FastAPI) -> object:
     yield
     logger.info("CrawlRX shutting down")
     stop_intelligence()
-    shutdown_queue()
+    await shutdown_queue()
     _shutdown_log_executor()
 
 

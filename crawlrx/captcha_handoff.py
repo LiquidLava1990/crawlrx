@@ -24,8 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
-import time
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, runtime_checkable
 
@@ -129,25 +129,32 @@ class VisibleBrowserHandoff:
             challenge.kind, challenge.url, self.wait_s,
         )
         try:
+            return await asyncio.wait_for(self._wait_for_user(page), timeout=self.wait_s)
+        except asyncio.TimeoutError:
+            logger.warning("Human CAPTCHA wait expired after %.2fs", self.wait_s)
+            return False
+
+    async def _wait_for_user(self, page: Any) -> bool:
+        try:
             await page.bring_to_front()
         except Exception as exc:  # noqa: BLE001 -- cosmetic only
             logger.debug("bring_to_front failed: %s", exc)
-        deadline = time.monotonic() + self.wait_s
-        while time.monotonic() < deadline:
-            await asyncio.sleep(self.poll_s)
+        while True:
+            await asyncio.sleep(min(self.poll_s, self.wait_s / 2))
             if not await page_still_blocked(page):
-                logger.info("captcha cleared by user at %s", challenge.url)
+                logger.info("captcha cleared by user")
                 return True
-        logger.warning("captcha at %s not solved within %.0fs", challenge.url, self.wait_s)
-        return False
 
 
 def _wait_from_env() -> float:
     raw = os.getenv("CRAWLRX_CAPTCHA_WAIT", "").strip()
     try:
-        return float(raw) if raw else _DEFAULT_WAIT_S
+        seconds = float(raw) if raw else _DEFAULT_WAIT_S
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError
+        return seconds
     except ValueError:
-        logger.warning("CRAWLRX_CAPTCHA_WAIT=%r is not a number; using %.0fs", raw, _DEFAULT_WAIT_S)
+        logger.warning("Invalid CRAWLRX_CAPTCHA_WAIT, using %.0fs", _DEFAULT_WAIT_S)
         return _DEFAULT_WAIT_S
 
 
@@ -239,8 +246,11 @@ async def hand_off(page: Any, url: str, html: str, title: str = "") -> tuple[boo
             cleared, details = await detailed(page, challenge)
         else:
             cleared = await handoff.resolve(page, challenge)
+        if not isinstance(cleared, bool) or not isinstance(details, dict):
+            raise TypeError("invalid CAPTCHA handoff result")
     except Exception as exc:  # noqa: BLE001 -- a broken plug-in must not crash the scrape
-        logger.error("captcha hand-off %r failed: %s: %s", handoff.name, type(exc).__name__, exc)
+        logger.error("captcha hand-off %r failed: %s", handoff.name, type(exc).__name__)
+        details = {}
         cleared = False
     return cleared, {**challenge.as_dict(handoff.name), **details}
 

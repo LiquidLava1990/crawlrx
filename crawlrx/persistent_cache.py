@@ -28,12 +28,15 @@ class PersistentCache:
     """
     
     def __init__(self, db_path: str, ttl_seconds: int = 3600, max_entries: int = 10000) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be positive")
         self.db_path = db_path
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
+        self._connection: Optional[sqlite3.Connection] = None
         self._cleanup_stopped = False
         self._cleanup_timer: threading.Timer | None = None
         
@@ -49,8 +52,7 @@ class PersistentCache:
     
     def _init_db(self) -> None:
         """Initialize SQLite database with cache table."""
-        with sqlite3.connect(self.db_path, check_same_thread=False, timeout=10) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
+        with self._open_wal_conn() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS cache (
                     key TEXT PRIMARY KEY,
@@ -110,9 +112,8 @@ class PersistentCache:
             self._misses += 1
             return None
 
-    def _get_locked(self, key: str) -> Optional[dict]:
-        with sqlite3.connect(self.db_path, check_same_thread=False, timeout=10) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
+    def _get_locked(self, key: str) -> Optional[tuple[dict, float]]:
+        with self._open_wal_conn() as conn:
             cursor = conn.execute(
                 "SELECT value, expires_at FROM cache WHERE key = ?",
                 (key,),
@@ -122,15 +123,21 @@ class PersistentCache:
                 self._misses += 1
                 return None
             value_json, expires_at = row
-            if time.time() > expires_at:
+            if time.time() >= expires_at:
                 conn.execute("DELETE FROM cache WHERE key = ?", (key,))
                 conn.commit()
                 self._misses += 1
                 return None
-            return self._decode_or_purge(conn, key, value_json)
+            value = self._decode_or_purge(conn, key, value_json)
+            return (value, expires_at) if value is not None else None
 
     def get(self, key: str) -> Optional[dict]:
         """Return the cached dict for ``key`` or None if missing/expired."""
+        entry = self.get_entry(key)
+        return entry[0] if entry is not None else None
+
+    def get_entry(self, key: str) -> Optional[tuple[dict, float]]:
+        """Return a value and its original expiry for memory-cache promotion."""
         with self._lock:
             try:
                 return self._get_locked(key)
@@ -139,7 +146,8 @@ class PersistentCache:
                 self._misses += 1
                 return None
     
-    def set(self, key: str, value: dict) -> None:
+    def set(self, key: str, value: dict, ttl_override: Optional[int] = None,
+            *, expires_at: Optional[float] = None) -> None:
         """
         Store value in persistent cache with TTL.
         
@@ -149,17 +157,15 @@ class PersistentCache:
         """
         with self._lock:
             try:
-                # Evict oldest entries if at capacity
-                self._evict_if_needed()
-                
                 # Serialize value to JSON
                 value_json = json.dumps(value, default=str)
                 
-                expires_at = time.time() + self.ttl_seconds
                 created_at = time.time()
+                if expires_at is None:
+                    ttl = self.ttl_seconds if ttl_override is None else ttl_override
+                    expires_at = created_at + ttl
                 
-                with sqlite3.connect(self.db_path, check_same_thread=False, timeout=10) as conn:
-                    conn.execute("PRAGMA journal_mode=WAL")
+                with self._open_wal_conn() as conn:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO cache (key, value, expires_at, created_at)
@@ -167,6 +173,7 @@ class PersistentCache:
                         """,
                         (key, value_json, expires_at, created_at)
                     )
+                    self._evict_if_needed(conn)
                     conn.commit()
                 
                 logger.debug("Persistent cache set for key: %s (TTL: %ds)", key[:16], self.ttl_seconds)
@@ -175,18 +182,19 @@ class PersistentCache:
                 logger.error("Failed to set cache for key %s: %s", key[:16], e)
                 return None  # explicit recovery: non-fatal: (sqlite3.Error, TypeError) is recorded but does not abort the caller
     
-    def _evict_if_needed(self) -> None:
+    def _evict_if_needed(self, conn: sqlite3.Connection) -> None:
         """Evict oldest entries if cache is at capacity."""
         try:
-            with sqlite3.connect(self.db_path, check_same_thread=False, timeout=10) as conn:
-                conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
                 # Count current entries
                 cursor = conn.execute("SELECT COUNT(*) FROM cache")
                 count = cursor.fetchone()[0]
                 
-                if count >= self.max_entries:
+                if count > self.max_entries:
+                    conn.execute("DELETE FROM cache WHERE expires_at <= ?", (time.time(),))
+                    count = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
                     # Delete oldest entries (by created_at)
-                    to_delete = count - self.max_entries + 1  # +1 to make room for new entry
+                    to_delete = max(0, count - self.max_entries)
                     conn.execute(
                         """
                         DELETE FROM cache WHERE key IN (
@@ -202,10 +210,22 @@ class PersistentCache:
             return None  # explicit recovery: non-fatal: sqlite3.Error is recorded but does not abort the caller
     
     def _open_wal_conn(self) -> sqlite3.Connection:
-        """Open a WAL-mode connection (caller ``with``-manages lifetime)."""
-        conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        """Reuse one connection; all callers serialize access with ``_lock``."""
+        if self._connection is None:
+            self._connection = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10)
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            # Cache data can be re-fetched after a crash; WAL NORMAL avoids a
+            # disk flush for every disposable response while keeping DB integrity.
+            self._connection.execute("PRAGMA synchronous=NORMAL")
+        return self._connection
+
+    def close(self) -> None:
+        """Stop cleanup and close the database handle on service shutdown."""
+        self.stop_cleanup()
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
 
     def delete(self, key: str) -> None:
         """Remove a specific key from persistent cache."""
@@ -243,8 +263,7 @@ class PersistentCache:
         """
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path, check_same_thread=False, timeout=10) as conn:
-                    conn.execute("PRAGMA journal_mode=WAL")
+                with self._open_wal_conn() as conn:
                     # Count non-expired entries
                     now = time.time()
                     cursor = conn.execute(
@@ -293,8 +312,7 @@ class PersistentCache:
         """
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path, check_same_thread=False, timeout=10) as conn:
-                    conn.execute("PRAGMA journal_mode=WAL")
+                with self._open_wal_conn() as conn:
                     now = time.time()
                     cursor = conn.execute(
                         "DELETE FROM cache WHERE expires_at <= ?",
@@ -358,5 +376,7 @@ def reset_persistent_cache() -> None:
     """Reset the singleton (mainly for testing)."""
     global _persistent_cache
     with _persistent_cache_lock:
+        if _persistent_cache is not None:
+            _persistent_cache.close()
         _persistent_cache = None
 

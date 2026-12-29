@@ -45,6 +45,8 @@ class ResponseCache:
     """
 
     def __init__(self, ttl_seconds: int = CACHE_TTL, max_size: int = 500) -> None:
+        if max_size < 1:
+            raise ValueError("max_size must be positive")
         self.ttl_seconds = ttl_seconds
         self.max_size = max_size
         self._cache: Dict[str, Dict[str, Any]] = {}  # key -> {"value": ..., "expires_at": ...}
@@ -58,7 +60,7 @@ class ResponseCache:
         if key not in self._cache:
             return None
         entry = self._cache[key]
-        if time.time() > entry["expires_at"]:
+        if time.time() >= entry["expires_at"]:
             self._cache.pop(key, None)
             self._access_order.pop(key, None)
             return None
@@ -74,7 +76,7 @@ class ResponseCache:
         """Layer-2 lookup; caller MUST hold ``self._lock``."""
         try:
             persistent = get_persistent_cache()
-            persisted_value = persistent.get(key)
+            persisted_entry = persistent.get_entry(key)
         except _PERSISTENT_CACHE_EXCEPTIONS as exc:
             logger.debug(
                 "Persistent cache lookup failed (%s): %s",
@@ -82,11 +84,13 @@ class ResponseCache:
                 exc,
             )
             return None
-        if persisted_value is None:
+        if persisted_entry is None:
             return None
+        persisted_value, expires_at = persisted_entry
+        self._evict_for_key(key)
         self._cache[key] = {
             "value": persisted_value,
-            "expires_at": time.time() + self.ttl_seconds,
+            "expires_at": expires_at,
         }
         self._access_order[key] = None
         self._access_order.move_to_end(key)
@@ -98,7 +102,7 @@ class ResponseCache:
         """Two-layer lookup (in-memory then persistent); ``None`` if absent."""
         with self._lock:
             memory_hit = self._try_memory_hit(key)
-            if memory_hit is not None:
+            if memory_hit is not None or key in self._cache:
                 return memory_hit
             persistent_hit = self._try_persistent_hit(key)
             if persistent_hit is not None:
@@ -106,12 +110,14 @@ class ResponseCache:
             self._misses += 1
             return None
 
-    def _persist_dict(self, key: str, value: Any) -> None:
-        """Best-effort persistent-cache write of dict payloads."""
-        if not isinstance(value, dict):
-            return
+    def _persist_dict(self, key: str, value: Any, expires_at: float) -> None:
+        """Persist dicts; discard older disk values for memory-only payloads."""
         try:
-            get_persistent_cache().set(key, value)
+            persistent = get_persistent_cache()
+            if isinstance(value, dict):
+                persistent.set(key, value, expires_at=expires_at)
+            else:
+                persistent.delete(key)
         except _PERSISTENT_CACHE_EXCEPTIONS as exc:
             logger.debug(
                 "Failed to write to persistent cache (%s): %s",
@@ -119,17 +125,19 @@ class ResponseCache:
                 exc,
             )
 
+    def _evict_for_key(self, key: str) -> None:
+        """Make room for a new key; overwrites never evict an unrelated entry."""
+        if key in self._cache:
+            return
+        while len(self._cache) >= self.max_size and self._access_order:
+            oldest_key, _ = self._access_order.popitem(last=False)
+            self._cache.pop(oldest_key, None)
+
     def set(self, key: str, value: object, ttl_override: Optional[int] = None) -> None:
         """Store value in both in-memory and persistent cache with TTL."""
         ttl = ttl_override if ttl_override is not None else self.ttl_seconds
         with self._lock:
-            # Evict oldest entries if at capacity
-            while len(self._cache) >= self.max_size and self._access_order:
-                oldest_key = next(iter(self._access_order))
-                logger.debug("Cache eviction for key: %s", oldest_key[:16])
-                del self._cache[oldest_key]
-                del self._access_order[oldest_key]
-
+            self._evict_for_key(key)
             expires_at = time.time() + ttl
             self._cache[key] = {
                 "value": value,
@@ -138,7 +146,7 @@ class ResponseCache:
             self._access_order[key] = None
             self._access_order.move_to_end(key)
             logger.debug("Cache set for key: %s (TTL: %ds)", key[:16], ttl)
-            self._persist_dict(key, value)
+            self._persist_dict(key, value, expires_at)
 
     def invalidate(self, key: str) -> None:
         """Remove a specific key from cache."""
@@ -148,6 +156,10 @@ class ResponseCache:
                 if key in self._access_order:
                     del self._access_order[key]
                 logger.debug("Cache invalidated for key: %s", key[:16])
+            try:
+                get_persistent_cache().delete(key)
+            except _PERSISTENT_CACHE_EXCEPTIONS as exc:
+                logger.warning("Persistent cache invalidation failed: %s", exc)
 
     def clear(self) -> None:
         """Clear all entries from cache."""
@@ -156,6 +168,10 @@ class ResponseCache:
             self._cache.clear()
             self._access_order.clear()
             logger.info("Cache cleared - removed %d entries", count)
+            try:
+                get_persistent_cache().clear()
+            except _PERSISTENT_CACHE_EXCEPTIONS as exc:
+                logger.warning("Persistent cache clear failed: %s", exc)
 
     def _persistent_stats_block(self) -> Dict[str, Any]:
         """Return a stats sub-dict for the persistent layer (or error info)."""

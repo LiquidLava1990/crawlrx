@@ -189,6 +189,8 @@ async def execute_job_attempt(
     start_time = time.time()
     try:
         result = await dispatch()
+        if result is not None and not isinstance(result, dict):
+            raise TypeError("Job response must be a JSON object")
         success = bool(result.get("success", False)) if result else False
         error_msg = (
             result.get("error", "Unknown error")
@@ -200,7 +202,6 @@ async def execute_job_attempt(
         result = None
         success = False
         error_msg = str(exc)
-        return None  # explicit recovery: non-fatal: JOB_DISPATCH_EXCEPTIONS is recorded but does not abort the caller
     elapsed_ms = int((time.time() - start_time) * 1000)
     return JobAttemptOutcome(
         success=success,

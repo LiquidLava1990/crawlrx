@@ -61,11 +61,13 @@ def cache_get(cache_key: str) -> Optional[dict]:
     if not row:
         return None
     results_json, engine, created_at = row
-    if time.time() - created_at > SEARCH_CACHE_TTL:
+    if not isinstance(created_at, (int, float)) or not 0 <= time.time() - created_at < SEARCH_CACHE_TTL:
         return None
     try:
         data = json.loads(results_json)
-    except json.JSONDecodeError:
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            return None
+    except (ValueError, TypeError, RecursionError):
         logger.warning("Cache get: corrupted JSON")
         return None
     logger.info("Cache HIT for key %s (engine=%s)", cache_key, engine)
@@ -100,22 +102,27 @@ def make_cache_key(
     country: Optional[str],
 ) -> str:
     """Build a deterministic cache key."""
-    parts = "%s|%s|%d|%s|%s" % (
+    parts = json.dumps((
         query.lower().strip(),
         engine,
         num_results,
         language or "",
         country or "",
-    )
+    ), separators=(",", ":"))
     return hashlib.sha256(parts.encode()).hexdigest()[:32]
 
 
 def dedup_results(results: List[dict]) -> List[dict]:
     """Deduplicate results list by URL, preserving order."""
+    from ._search_fusion_helpers import normalize_url
+
     seen: set = set()
     out: List[dict] = []
     for r in results:
-        url = r.get("url", "")
+        raw = r.get("url")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        url = normalize_url(raw)
         if url and url not in seen:
             seen.add(url)
             out.append(r)

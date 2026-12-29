@@ -57,10 +57,7 @@ def clean_text(text: str) -> str:
     """Collapse whitespace, strip empty lines, trim outer whitespace."""
     if not text:
         return ""
-    text = re.sub(r'\s+', ' ', text)
-    text = text.strip()
-    text = '\n'.join(line for line in text.split('\n') if line.strip())
-    return text
+    return " ".join(text.split())
 
 
 def count_words(text: str) -> int:
@@ -138,7 +135,7 @@ def _try_markdownify(html_clean: str) -> Optional[str]:
             bullets="-",
             strip=["script", "style", "nav", "header", "footer", "aside"],
         )
-        return clean_text(markdown)
+        return markdown.strip("\r\n")
     except _HTML_CONVERT_EXCEPTIONS as exc:
         logger.warning("markdownify failed: %s", exc)
         return None
@@ -155,7 +152,7 @@ def _try_html2text(html_clean: str) -> Optional[str]:
         converter.ignore_tables = False
         converter.body_width = 0
         converter.wrap_links = False
-        return clean_text(converter.handle(html_clean))
+        return converter.handle(html_clean).strip("\r\n")
     except _HTML_CONVERT_EXCEPTIONS as exc:
         logger.warning("html2text failed: %s", exc)
         return None

@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -23,7 +23,6 @@ from ._queue_helpers import (
     JobAttemptOutcome,
     call_local_api,
     execute_job_attempt,
-    schedule_on_running_loop,
 )
 from .config import DEFAULT_RATE_LIMIT_RPM, RATE_LIMIT_JITTER
 
@@ -71,7 +70,7 @@ class QueueStats(BaseModel):
 
 
 class SubmitRequest(BaseModel):
-    endpoint: str = Field(..., description="Endpoint to call: /crawl, /scrape, /batch")
+    endpoint: Literal["crawl", "/crawl", "scrape", "/scrape", "batch", "/batch"]
     url: str = Field(..., description="URL to process")
     payload: Optional[dict] = Field(default=None, description="Additional parameters for the endpoint")
 
@@ -124,6 +123,7 @@ class JobQueue:
         self.running: bool = False
         self.rate_limiter: DomainRateLimiter = get_rate_limiter()
         self._background_tasks: set = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     @property
     def pending_queue(self) -> asyncio.Queue:
@@ -136,38 +136,44 @@ class JobQueue:
         """Start the background worker task."""
         if self.running:
             return
-        self.running = True
         if loop is None:
             loop = asyncio.get_running_loop()
+        self._loop = loop
+        self.running = True
         self.semaphore = asyncio.Semaphore(self.MAX_CONCURRENT)
         self.worker_task = loop.create_task(self._worker())
         logger.info("[QUEUE] Worker started (max_concurrent=%d)", self.MAX_CONCURRENT)
 
     def stop(self) -> None:
-        """Stop the background worker."""
+        """Cancel workers and retries; finish outstanding jobs truthfully."""
         self.running = False
         if self.worker_task:
             self.worker_task.cancel()
-            logger.info("[QUEUE] Worker stopped")
+        for task in list(self._background_tasks):
+            task.cancel()
+        with self.jobs_lock:
+            for job in self.jobs.values():
+                if job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING):
+                    job.status = JobStatus.FAILED
+                    job.error = "Service shutting down"
+                    job.completed_at = time.time()
+        logger.info("[QUEUE] Worker stopped")
+
+    async def close(self) -> None:
+        """Await cancellation before closing shared browser resources."""
+        tasks = list(self._background_tasks)
+        if self.worker_task:
+            tasks.append(self.worker_task)
+        self.stop()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
 
     def _enqueue_pending(self, job_id: str) -> None:
-        """Push ``job_id`` onto the pending queue, preferring the running loop."""
-        if schedule_on_running_loop(self.pending_queue.put(job_id)):
-            return
-        try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            logger.warning(
-                "[QUEUE] No event loop available, job %s queued but not dispatched yet",
-                job_id,
-            )
-            return None  # explicit recovery: non-fatal: RuntimeError is recorded but does not abort the caller
-        if loop.is_running():
-            task = asyncio.ensure_future(self.pending_queue.put(job_id), loop=loop)
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+        """Publish without allocating an untracked coroutine per submission."""
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.pending_queue.put_nowait, job_id)
         else:
-            loop.run_until_complete(self.pending_queue.put(job_id))
+            self.pending_queue.put_nowait(job_id)
 
     def submit(self, endpoint: str, url: str, payload: Optional[dict] = None) -> str:
         """Submit a new job to the queue; return its ``job_id``."""
@@ -195,7 +201,7 @@ class JobQueue:
         to_remove = len(self.jobs) - self.MAX_HISTORY
         removed = 0
         for job in sorted_jobs:
-            if job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            if job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING):
                 continue
             del self.jobs[job.job_id]
             removed += 1
@@ -245,16 +251,17 @@ class JobQueue:
             return True
 
     async def _worker(self) -> None:
-        """Background worker that drains the pending queue."""
+        """Keep a fixed consumer count so a backlog stays in the queue."""
         logger.info("[QUEUE] Worker loop started")
+        await asyncio.gather(*(self._consume_jobs() for _ in range(self.MAX_CONCURRENT)))
+
+    async def _consume_jobs(self) -> None:
         while self.running:
+            job_id = await self.pending_queue.get()
             try:
-                job_id = await asyncio.wait_for(self.pending_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            task = asyncio.create_task(self._process_job(job_id))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+                await self._process_job(job_id)
+            finally:
+                self.pending_queue.task_done()
 
     def _claim_pending_job(self, job_id: str) -> Optional[Job]:
         """Mark a pending job as RUNNING and return its in-place ref, or None."""
@@ -403,6 +410,13 @@ async def queue_submit(request: SubmitRequest) -> SubmitResponse:
     return SubmitResponse(job_id=job_id)
 
 
+@router.get("/stats", response_model=QueueStats, summary="Queue statistics")
+async def queue_stats() -> QueueStats:
+    """Get queue statistics: pending, running, done, failed counts."""
+    queue = get_job_queue()
+    return queue.stats()
+
+
 @router.get("/{job_id}", response_model=Job, summary="Get job status")
 async def queue_get(job_id: str) -> Job:
     """Get the status and result of a job."""
@@ -422,13 +436,6 @@ async def queue_list(
     queue = get_job_queue()
     jobs = queue.list(status=status, limit=limit)
     return JobListResponse(jobs=jobs, count=len(jobs))
-
-
-@router.get("/stats", response_model=QueueStats, summary="Queue statistics")
-async def queue_stats() -> QueueStats:
-    """Get queue statistics: pending, running, done, failed counts."""
-    queue = get_job_queue()
-    return queue.stats()
 
 
 @router.delete("/{job_id}", summary="Cancel a pending job")
@@ -457,9 +464,9 @@ def init_queue() -> None:
     _try_start_queue(queue)
 
 
-def shutdown_queue() -> None:
+async def shutdown_queue() -> None:
     """Shutdown the queue on app shutdown."""
     global _queue
     if _queue:
-        _queue.stop()
+        await _queue.close()
         _queue = None

@@ -188,7 +188,7 @@ def _decode_ddg_redirect(url: str) -> str:
         return url
     parsed = urllib.parse.urlparse(url)
     params = urllib.parse.parse_qs(parsed.query)
-    return urllib.parse.unquote(params.get("uddg", [url])[0])
+    return params.get("uddg", [url])[0]
 
 
 async def _extract_ddg_record(container: PageElement) -> Optional[dict]:
