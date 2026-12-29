@@ -450,11 +450,17 @@ async def lifespan(app: FastAPI) -> object:
     start_intelligence()
     if _verify_playwright_available():
         await _verify_chromium_binary()
-    yield
-    logger.info("CrawlRX shutting down")
-    stop_intelligence()
-    await shutdown_queue()
-    _shutdown_log_executor()
+    try:
+        yield
+    finally:
+        from .browser_pool import shutdown_browser_pool
+        logger.info("CrawlRX shutting down")
+        try:
+            stop_intelligence()
+            await shutdown_queue()
+        finally:
+            await shutdown_browser_pool()
+            _shutdown_log_executor()
 
 
 # -"--"- FastAPI App -"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"--"-

@@ -22,7 +22,7 @@ _MEDIUM_AUTH_DOMAINS = {
 
 def _normalize_host(url: str) -> str:
     try:
-        host = urlparse(url).netloc.lower()
+        host = (urlparse(url).hostname or "").rstrip(".")
     except (ValueError, TypeError):
         return ""
     return host[4:] if host.startswith("www.") else host
@@ -51,17 +51,17 @@ def _freshness_for_days(days: int) -> float:
 
 
 def _freshness_from_year_match(low: str) -> Optional[float]:
-    match = re.search(r"20(\d{2})", low)
+    match = re.search(r"\b20(\d{2})\b", low)
     if not match:
         return None
     year = 2000 + int(match.group(1))
     current_year = int(_time.strftime("%Y"))
     diff = current_year - year
-    return max(0.1, 0.8 - diff * 0.15)
+    return max(0.1, 0.8 - diff * 0.15) if diff >= 0 else None
 
 
 _FRESHNESS_INSTANT_TOKENS = ("hour", "minute", "just now", "second")
-_FRESHNESS_TODAY_TOKENS = ("today", "1 day")
+_FRESHNESS_TODAY_TOKENS = ("today",)
 
 
 def _freshness_from_keywords(low: str) -> Optional[float]:
@@ -75,10 +75,10 @@ def _freshness_from_keywords(low: str) -> Optional[float]:
 
 def _freshness_from_relative(low: str) -> Optional[float]:
     """Map ``N day(s)``/``N month(s)`` substrings to a score, or None."""
-    days_match = re.search(r"(\d+)\s*day", low)
+    days_match = re.search(r"\b(\d{1,6})\s*days?\b", low)
     if days_match:
         return _freshness_for_days(int(days_match.group(1)))
-    months_match = re.search(r"(\d+)\s*month", low)
+    months_match = re.search(r"\b(\d{1,6})\s*months?\b", low)
     if months_match:
         return max(0.1, 0.5 - int(months_match.group(1)) * 0.05)
     return None

@@ -42,6 +42,8 @@ _TRUSTED_DOMAINS: Tuple[str, ...] = (
     "medium.com", "substack.com", "techcrunch.com", "theverge.com",
 )
 
+_TRUSTED_SUFFIXES = tuple("." + domain for domain in _TRUSTED_DOMAINS)
+
 # Buckets for ``score_freshness`` -- (max-age-days, score).
 _FRESHNESS_BUCKETS: Tuple[Tuple[int, float], ...] = (
     (1, 1.0), (7, 0.9), (30, 0.8), (90, 0.7),
@@ -137,8 +139,11 @@ def _term_overlap(query_terms: set, source_terms: set) -> float:
 
 
 def _trust_boost(url: str) -> float:
-    url_lower = url.lower()
-    return 0.15 if any(domain in url_lower for domain in _TRUSTED_DOMAINS) else 0.0
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return 0.0
+    return 0.15 if host in _TRUSTED_DOMAINS or host.endswith(_TRUSTED_SUFFIXES) else 0.0
 
 
 @dataclass(frozen=True)

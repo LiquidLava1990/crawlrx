@@ -1,18 +1,10 @@
 """Metadata extraction: title, description, OG tags, canonical, favicon."""
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict
 from urllib.parse import urljoin
 
 from ._utils_html import BS4_AVAILABLE, BeautifulSoup
-
-_BS4_PARSE_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    AttributeError, TypeError, ValueError, KeyError, IndexError, LookupError,
-)
-
-logger = logging.getLogger(__name__)
-
 
 METADATA_SELECTORS = {
     "title": 'meta[name="title"]',
@@ -32,7 +24,7 @@ _METADATA_INITIAL: Dict[str, Any] = {
     "og_description": None, "og_image": None, "og_url": None,
     "canonical": None, "favicon": None, "author": None,
 }
-_METADATA_ABSOLUTISE_KEYS = ("canonical", "og_url", "og_image")
+_METADATA_ABSOLUTISE_KEYS = ("canonical", "og_url", "og_image", "favicon")
 
 
 def _resolve_link(base: str, value: str) -> str | None:
@@ -42,40 +34,22 @@ def _resolve_link(base: str, value: str) -> str | None:
         return None
 
 
-def _assign_metadata_value(
-    metadata: Dict[str, Any],
-    key: str,
-    elem: Any,
-    base_url: str,
-) -> None:
-    """Assign one metadata field from a parsed BS4 element."""
-    if key == "title":
-        metadata[key] = elem.get("content")
-        return
-    if key == "canonical":
-        metadata[key] = elem.get("href")
-        return
-    if key == "favicon":
-        href = elem.get("href")
-        metadata[key] = _resolve_link(base_url, href) if href else None
-        return
-    metadata[key] = elem.get("content")
-
-
-def _populate_metadata_meta_tags(
-    metadata: Dict[str, Any],
-    soup: "BeautifulSoup",
-    base_url: str,
-) -> None:
-    """Walk :data:`METADATA_SELECTORS`, write each match into ``metadata``."""
-    for key, selector in METADATA_SELECTORS.items():
-        try:
-            elem = soup.select_one(selector)
-        except _BS4_PARSE_EXCEPTIONS as exc:
-            logger.debug("metadata select_one suppressed: %s", exc)
-            continue
-        if elem is not None:
-            _assign_metadata_value(metadata, key, elem, base_url)
+def _populate_metadata_meta_tags(metadata: Dict[str, Any], soup: "BeautifulSoup") -> None:
+    """Keep the first nonempty value for each recognized field."""
+    for element in soup.find_all(("meta", "link")):
+        if element.name == "meta":
+            name = str(element.get("name") or "").strip().lower()
+            prop = str(element.get("property") or "").strip().lower()
+            key = prop.replace("og:", "og_", 1) if prop.startswith("og:") else name
+            if key in ("canonical", "favicon"):
+                continue
+            value = (element.get("content") or "").strip()
+        else:
+            rel = {token.lower() for token in element.get("rel", [])}
+            key = "canonical" if "canonical" in rel else "favicon" if "icon" in rel else ""
+            value = (element.get("href") or "").strip()
+        if key in metadata and value and not metadata[key]:
+            metadata[key] = value
 
 
 def _backfill_title(metadata: Dict[str, Any], soup: "BeautifulSoup") -> None:
@@ -99,12 +73,15 @@ def extract_metadata(html: str, base_url: str) -> Dict[str, Any]:
     """Extract page metadata (title, description, OG tags, canonical, favicon)."""
     if not BS4_AVAILABLE or not html:
         return {}
-    soup = BeautifulSoup(html, "html.parser")
+    from bs4 import SoupStrainer
+
+    tags = SoupStrainer(["title", "meta", "link", "base"])
+    soup = BeautifulSoup(html, "html.parser", parse_only=tags)
     metadata: Dict[str, Any] = dict(_METADATA_INITIAL)
     base = soup.find("base", href=True)
     if base:
         base_url = _resolve_link(base_url, base["href"]) or base_url
-    _populate_metadata_meta_tags(metadata, soup, base_url)
+    _populate_metadata_meta_tags(metadata, soup)
     _backfill_title(metadata, soup)
     _absolutise_metadata_urls(metadata, base_url)
     return metadata

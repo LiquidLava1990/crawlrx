@@ -1,6 +1,7 @@
 """SERP parsers (Google / Bing / DDG). Split from search.py."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import urllib.parse
 from typing import Any, Awaitable, Callable, List, Optional
@@ -69,15 +70,16 @@ async def _run_parse_loop(
         return []
     out: List[dict] = []
     seen: set = set()
-    for container in containers:
-        record = await extractor(container)
-        if record is None:
-            continue
-        if record["url"] in seen:
-            continue
-        seen.add(record["url"])
-        record.update({"position": len(out) + 1, "content": None})
-        out.append(record)
+    # Bound concurrent reads while keeping results in source order.
+    for offset in range(0, len(containers), 4):
+        cards = containers[offset:offset + 4]
+        records = await asyncio.gather(*(extractor(card) for card in cards))
+        for record in records:
+            if record is None or record["url"] in seen:
+                continue
+            seen.add(record["url"])
+            record.update({"position": len(out) + 1, "content": None})
+            out.append(record)
     return out
 
 
@@ -106,9 +108,14 @@ _GOOGLE_SNIPPET_SELECTORS = (
 def _is_google_internal(url: str) -> bool:
     if not url_starts_with_http(url):
         return True
-    if url.startswith("https://www.google.com"):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").rstrip(".")
+    except ValueError:
         return True
-    return "google.com" in url and "/search" in url
+    return host in ("google.com", "www.google.com") or (
+        host.endswith(".google.com") and parsed.path == "/search"
+    )
 
 
 async def _extract_google_record(container: PageElement) -> Optional[dict]:

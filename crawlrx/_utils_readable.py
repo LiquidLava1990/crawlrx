@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import re
+from html import unescape
 from typing import Any, Dict
 
 from ._utils_html import (
@@ -13,7 +14,6 @@ from ._utils_html import (
     BeautifulSoup,
     clean_text,
     count_words,
-    html_to_markdown,
     strip_noise_elements,
 )
 
@@ -33,10 +33,13 @@ def _readable_via_readability(html: str, result: Dict[str, Any]) -> bool:
         return False
     try:
         doc = Document(html)
-        result["title"] = doc.title() or ""
         readable_html = doc.summary()
+        text = _strip_html_text(readable_html)
+        if not text:
+            return False
+        result["title"] = doc.title() or ""
         result["html"] = readable_html
-        result["text"] = _strip_html_text(readable_html)
+        result["text"] = text
         result["word_count"] = count_words(result["text"])
         return True
     except _HTML_CONVERT_EXCEPTIONS as exc:
@@ -51,8 +54,17 @@ def _strip_html_text(readable_html: str) -> str:
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
         return clean_text(soup.get_text(separator="\n", strip=True))
-    plain = re.sub(r"<[^>]+>", " ", readable_html)
-    return clean_text(re.sub(r"\s+", " ", plain))
+    return _regex_plain_text(readable_html)
+
+
+def _regex_plain_text(html: str) -> str:
+    """Keep the dependency-free fallback free of code and decode entities."""
+    html = re.sub(r"<!--.*?-->", " ", html, flags=re.DOTALL)
+    html = re.sub(
+        r"<(script|style|noscript|head)\b[^>]*>.*?(?:</\1\s*>|$)", " ", html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return clean_text(unescape(re.sub(r"<[^>]+>", " ", html)))
 
 
 _READABLE_MAIN_SELECTORS = ("main", "article")
@@ -77,11 +89,12 @@ def _readable_via_bs4(html: str, result: Dict[str, Any]) -> None:
     soup = BeautifulSoup(html, "html.parser")
     title_tag = soup.find("title")
     result["title"] = title_tag.get_text(strip=True) if title_tag else ""
+    for tag in soup.find_all(["head", "title"]):
+        tag.decompose()
     soup = strip_noise_elements(soup)
     main_content = _pick_main_content(soup)
     if main_content is None:
-        result["text"] = clean_text(soup.get_text(separator="\n", strip=True))
-        return
+        main_content = soup
     for tag in main_content.find_all(["script", "style", "noscript"]):
         tag.decompose()
     result["html"] = str(main_content)
@@ -90,12 +103,8 @@ def _readable_via_bs4(html: str, result: Dict[str, Any]) -> None:
 
 def _readable_ultimate_fallback(html: str, url: str, result: Dict[str, Any]) -> None:
     """Last-resort regex strip when BS4 unavailable or all else fails."""
-    if not BS4_AVAILABLE:
-        result["text"] = html_to_markdown(html, base_url=url)
-        result["html"] = html
-        return
-    plain = re.sub(r"<[^>]+>", " ", html)
-    result["text"] = clean_text(re.sub(r"\s+", " ", plain))
+    result["text"] = _regex_plain_text(html)
+    result["html"] = html
 
 
 def _readable_bs4_or_fallback(html: str, url: str, result: Dict[str, Any]) -> None:

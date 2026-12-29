@@ -103,7 +103,7 @@ def make_cache_key(
 ) -> str:
     """Build a deterministic cache key."""
     parts = json.dumps((
-        query.lower().strip(),
+        "v2", query.strip(),
         engine,
         num_results,
         language or "",

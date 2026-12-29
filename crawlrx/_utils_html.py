@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import logging
 import re
+from heapq import nsmallest
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 from ._scraper_helpers import PARSE_EXCEPTIONS
 
@@ -18,7 +19,7 @@ from ._scraper_helpers import PARSE_EXCEPTIONS
 # ---------------------------------------------------------------------------
 
 try:
-    from bs4 import BeautifulSoup, Tag
+    from bs4 import BeautifulSoup, Comment, Tag
     BS4_AVAILABLE = True
 except ImportError:
     BS4_AVAILABLE = False
@@ -79,12 +80,12 @@ def truncate_text(text: str, max_length: int = 500) -> str:
 # ---------------------------------------------------------------------------
 
 STRIP_SELECTORS = [
-    "nav", "header", "footer", "aside", "[class*='nav']", "[class*='header']",
-    "[class*='footer']", "[class*='sidebar']", "[class*='cookie']", "[class*='popup']",
-    "[id*='nav']", "[id*='header']", "[id*='footer']", "[id*='sidebar']",
+    "nav", "header", "footer", "aside", ".nav", ".navbar", ".navigation",
+    ".site-header", ".site-footer", ".sidebar", ".cookie", ".cookie-banner",
+    ".popup", "#nav", "#header", "#footer", "#sidebar",
     "script", "style", "noscript", "iframe", "object", "embed",
-    ".advertisement", ".ad", "[class*='ad-']", "[class*='ads']",
-    "[class*='social']", "[class*='share']", "[class*='newsletter']",
+    ".advertisement", ".ad", ".ads", ".ad-banner",
+    ".social", ".share", ".newsletter", "[hidden]", "[aria-hidden='true']",
 ]
 
 
@@ -93,15 +94,21 @@ def strip_noise_elements(soup: "BeautifulSoup") -> "BeautifulSoup":
     if not BS4_AVAILABLE:
         return soup
 
-    for selector in STRIP_SELECTORS:
-        try:
-            for element in soup.select(selector):
-                element.decompose()
-        except _BS4_PARSE_EXCEPTIONS as exc:
-            logger.debug("Suppressed error: %s", exc)
+    try:
+        for element in soup.select(",".join(STRIP_SELECTORS)):
+            if element.name is None:
+                continue
+            if (element.name in ("header", "footer")
+                    and element.find_parent(["article", "main"])
+                    and not element.has_attr("hidden")
+                    and element.get("aria-hidden") != "true"):
+                continue
+            element.decompose()
+    except _BS4_PARSE_EXCEPTIONS as exc:
+        logger.debug("Suppressed error: %s", exc)
 
     for comment in soup.find_all(
-        string=lambda text: isinstance(text, str) and text.strip().startswith('<!--')
+        string=lambda text: isinstance(text, Comment)
     ):
         comment.extract()
 
@@ -161,6 +168,7 @@ def _try_html2text(html_clean: str) -> Optional[str]:
 def _prepare_markdown_soup(html: str, base_url: str) -> "BeautifulSoup":
     """Parse, denoise, narrow to main content, absolutise links."""
     soup = BeautifulSoup(html, "html.parser")
+    base_url = _document_base(soup, base_url)
     soup = strip_noise_elements(soup)
     main_content = (
         soup.find("main")
@@ -277,12 +285,27 @@ def _bs4_to_markdown(soup: "BeautifulSoup") -> str:
 
 def _normalize_link(href: str, base_url: str) -> Optional[str]:
     """Resolve ``href`` against ``base_url`` and filter unsupported schemes."""
-    if href.startswith(("#", "javascript:", "mailto:", "tel:")):
+    if not isinstance(href, str):
         return None
-    full_url = urljoin(base_url, href)
-    if urlparse(full_url).scheme not in ("http", "https"):
+    href = href.strip()
+    if not href or href.startswith("#"):
         return None
-    return full_url
+    try:
+        full_url = urljoin(base_url, href)
+        parsed = urlparse(full_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        if parsed.port is not None and not 0 < parsed.port <= 65535:
+            return None
+        return full_url
+    except (ValueError, TypeError):
+        return None
+
+
+def _document_base(soup: "BeautifulSoup", base_url: str) -> str:
+    """Honor the first document base when it resolves to an HTTP(S) URL."""
+    base = soup.find("base", href=True)
+    return (_normalize_link(base.get("href"), base_url) if base else None) or base_url
 
 
 def extract_links(
@@ -292,73 +315,83 @@ def extract_links(
     max_count: int = 500,
 ) -> List[str]:
     """Extract unique absolute links (optionally same-domain only)."""
-    if not BS4_AVAILABLE or not html:
+    if not BS4_AVAILABLE or not html or max_count <= 0:
         return []
 
     soup = BeautifulSoup(html, 'html.parser')
+    document_base = _document_base(soup, base_url)
     links: set[str] = set()
-    base_domain = urlparse(base_url).netloc.lower() if base_url else ""
+    try:
+        base_domain = urlparse(base_url).netloc.lower() if base_url else ""
+    except ValueError:
+        base_domain = ""
 
     for a_tag in soup.find_all('a', href=True):
-        href = a_tag['href'].strip()
-        candidate = _normalize_link(href, base_url)
+        candidate = _normalize_link(a_tag['href'], document_base)
         if candidate is None:
             continue
+        candidate = urldefrag(candidate)[0]
         if same_domain and urlparse(candidate).netloc.lower() != base_domain:
             continue
         links.add(candidate)
 
-    result = sorted(list(links))
-    if len(result) > max_count:
-        logger.debug("extract_links: truncated %d links to %d (max_count)", len(result), max_count)
-        result = result[:max_count]
-    return result
+    return nsmallest(max_count, links)
 
 
 def _normalize_image(raw: str, base_url: str) -> Optional[str]:
     """Resolve image src/data-src against ``base_url``, drop ``data:`` URIs."""
-    src = (raw or "").strip()
-    if not src or src.startswith("data:"):
-        return None
-    full_url = urljoin(base_url, src)
-    if urlparse(full_url).scheme not in ("http", "https"):
-        return None
-    return full_url
+    return _normalize_link(raw, base_url)
+
+
+def _srcset_urls(value: str) -> List[str]:
+    """Read srcset URL tokens without splitting commas inside URL payloads."""
+    urls = []
+    position = 0
+    while position < len(value):
+        while position < len(value) and (value[position].isspace() or value[position] == ","):
+            position += 1
+        start = position
+        while position < len(value) and not value[position].isspace():
+            position += 1
+        token = value[start:position]
+        if token:
+            urls.append(token.rstrip(","))
+        if token.endswith(","):
+            continue
+        while position < len(value) and value[position] != ",":
+            position += 1
+    return urls
 
 
 def _collect_images_from_soup(soup: "BeautifulSoup", base_url: str) -> set[str]:
     """Walk soup for ``img[src]`` plus lazy-load attribute variants."""
     images: set[str] = set()
-    for img in soup.find_all('img', src=True):
-        candidate = _normalize_image(img['src'], base_url)
-        if candidate is not None:
-            images.add(candidate)
-    for img in soup.find_all('img'):
-        for attr in ('data-src', 'data-original', 'data-lazy-src'):
+    for img in soup.find_all(["img", "source"]):
+        if img.name == "source" and not img.find_parent("picture"):
+            continue
+        for attr in ('src', 'data-src', 'data-original', 'data-lazy-src'):
             raw = img.get(attr)
             if not raw:
                 continue
             candidate = _normalize_image(raw, base_url)
             if candidate is not None:
                 images.add(candidate)
+        for attr in ("srcset", "data-srcset", "data-lazy-srcset"):
+            for raw in _srcset_urls(img.get(attr, "")):
+                candidate = _normalize_image(raw, base_url)
+                if candidate is not None:
+                    images.add(candidate)
     return images
 
 
 def extract_images(html: str, base_url: str, max_count: int = 500) -> List[str]:
     """Extract unique absolute image URLs (lazy-load attributes included)."""
-    if not BS4_AVAILABLE or not html:
+    if not BS4_AVAILABLE or not html or max_count <= 0:
         return []
 
     soup = BeautifulSoup(html, 'html.parser')
-    images = _collect_images_from_soup(soup, base_url)
-    result = sorted(list(images))
-    if len(result) > max_count:
-        logger.debug(
-            "extract_images: truncated %d images to %d (max_count)",
-            len(result), max_count,
-        )
-        result = result[:max_count]
-    return result
+    images = _collect_images_from_soup(soup, _document_base(soup, base_url))
+    return nsmallest(max_count, images)
 
 
 # ---------------------------------------------------------------------------
