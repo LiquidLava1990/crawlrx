@@ -7,37 +7,39 @@ from crawlrx.queue import JobQueue, JobStatus
 
 
 @pytest.mark.parametrize("kind", ["blocked", "captcha_required"])
-def test_unattended_queue_moves_on(kind):
+def test_unattended_queue_moves_on(kind, monkeypatch):
     async def run():
         queue = JobQueue()
         queue.MAX_CONCURRENT = 1
         response = {"success": False, "error_type": kind, "error": "Access blocked"}
-        if kind == "captcha_required":
-            from crawlrx import captcha_handoff
-            page = object()  # No browser interaction is possible.
-            url = "https://blocked.example/"
-            captcha_handoff.set_handoff(captcha_handoff.NoHandoff())
-            try:
-                html = '<div class="g-recaptcha"></div>'
-                assert await captcha_handoff.clear_or_flag(page, url, html, "", response) is None
-                assert response["captcha"]["kind"] == "recaptcha"
-                assert response["captcha"]["handoff"] == "none"
-            finally:
-                captcha_handoff.set_handoff(None)
+        calls = []
 
         async def dispatch(job):
-            return response if job.job_id == first else {"success": True}
+            calls.append(job.job_id)
+            if job.job_id != first:
+                return {"success": True}
+            if kind == "captcha_required":
+                from crawlrx import captcha_handoff
+                monkeypatch.setattr(captcha_handoff, "get_handoff", captcha_handoff.NoHandoff)
+                html = '<div class="g-recaptcha"></div>'
+                await captcha_handoff.clear_or_flag(object(), job.url, html, "", response)
+            return response
 
         queue._dispatch_job = dispatch
+        queue.start()
         first = queue.submit("/scrape", "https://blocked.example/")
         second = queue.submit("/scrape", "https://allowed.example/")
         try:
-            await queue._process_job(first)
+            await asyncio.sleep(0)  # Allow thread-safe submission callbacks to publish both jobs.
+            await asyncio.wait_for(queue.pending_queue.join(), timeout=2)
+            assert calls == [first, second]
             assert queue.get(first).status == JobStatus.FAILED
             assert queue.get(first).attempts == 1
             assert queue.get(first).result == response
+            if kind == "captcha_required":
+                assert response["captcha"]["kind"] == "recaptcha"
+                assert response["captcha"]["handoff"] == "none"
             assert not queue._background_tasks
-            await queue._process_job(second)
             assert queue.get(second).status == JobStatus.DONE
         finally:
             await queue.close()

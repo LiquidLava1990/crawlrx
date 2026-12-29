@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import threading
 import time
@@ -41,34 +42,42 @@ class DomainBucket:
     """Token bucket for a single domain."""
 
     def __init__(self, rate_per_minute: float) -> None:
-        self.tokens: float = rate_per_minute  # Start with full bucket
+        self.capacity: float = max(1.0, rate_per_minute)
+        self.tokens: float = self.capacity
         self.rate_per_minute: float = rate_per_minute
-        self.last_refill: float = time.time()
+        self.last_refill: float = time.monotonic()
         self.lock: threading.Lock = threading.Lock()
 
     def _refill(self) -> None:
         """Add tokens based on time elapsed since last refill."""
-        now = time.time()
+        now = time.monotonic()
         elapsed_minutes = (now - self.last_refill) / 60.0
         tokens_to_add = elapsed_minutes * self.rate_per_minute
-        self.tokens = min(self.rate_per_minute, self.tokens + tokens_to_add)
+        self.tokens = min(self.capacity, self.tokens + tokens_to_add)
         self.last_refill = now
 
 
 class DomainRateLimiter:
     """Token bucket rate limiter keyed by domain."""
 
+    MAX_DOMAINS = 10_000
+
     def __init__(self, default_rpm: float, jitter: float) -> None:
         self.default_rpm: float = float(default_rpm)
-        self.jitter: float = jitter
+        self.jitter: float = float(jitter)
+        if not math.isfinite(self.default_rpm) or self.default_rpm <= 0:
+            raise ValueError("Rate per minute must be positive and finite")
+        if not math.isfinite(self.jitter) or self.jitter < 0:
+            raise ValueError("Rate-limit jitter must be nonnegative and finite")
         self.buckets: Dict[str, DomainBucket] = {}
+        self._overflow_bucket: Optional[DomainBucket] = None
         self.buckets_lock: threading.Lock = threading.Lock()
 
     def _get_domain(self, url: str) -> str:
         """Extract a normalised domain from ``url``."""
         try:
             parsed = urlparse(url)
-            domain = parsed.netloc.lower()
+            domain = (parsed.hostname or parsed.netloc).lower().rstrip(".")
             if domain.startswith("www."):
                 domain = domain[4:]
             return domain
@@ -76,16 +85,21 @@ class DomainRateLimiter:
             return url
 
     def _apply_jitter(self, wait_time: float) -> float:
-        """Apply +/- jitter randomisation to a wait time."""
+        """Add jitter without dispatching before the reserved slot."""
         if self.jitter <= 0:
             return wait_time
-        jitter_factor = 1.0 + random.uniform(-self.jitter, self.jitter)
+        jitter_factor = 1.0 + random.uniform(0, self.jitter)
         return wait_time * jitter_factor
 
     def _get_or_create_bucket(self, domain: str) -> DomainBucket:
         with self.buckets_lock:
             bucket = self.buckets.get(domain)
             if bucket is None:
+                if len(self.buckets) >= self.MAX_DOMAINS:
+                    # Share a conservative bucket without discarding existing rate debt.
+                    if self._overflow_bucket is None:
+                        self._overflow_bucket = DomainBucket(self.default_rpm)
+                    return self._overflow_bucket
                 bucket = DomainBucket(self.default_rpm)
                 self.buckets[domain] = bucket
             return bucket
@@ -96,10 +110,9 @@ class DomainRateLimiter:
         bucket = self._get_or_create_bucket(domain)
         with bucket.lock:
             bucket._refill()
-            if bucket.tokens >= 1.0:
-                bucket.tokens -= 1.0
-                return 0.0
-            tokens_needed = 1.0 - bucket.tokens
+            # Negative tokens reserve future slots for concurrent callers.
+            bucket.tokens -= 1.0
+            tokens_needed = max(0.0, -bucket.tokens)
             seconds_per_token = 60.0 / bucket.rate_per_minute
             return self._apply_jitter(tokens_needed * seconds_per_token)
 
@@ -108,10 +121,12 @@ class DomainRateLimiter:
         domain = self._get_domain(url)
         with self.buckets_lock:
             bucket = self.buckets.get(domain)
+            if bucket is None and len(self.buckets) >= self.MAX_DOMAINS:
+                bucket = self._overflow_bucket
             if bucket is None:
                 return {
                     "domain": domain,
-                    "tokens": self.default_rpm,
+                    "tokens": max(1.0, self.default_rpm),
                     "rate_per_minute": self.default_rpm,
                 }
         with bucket.lock:
