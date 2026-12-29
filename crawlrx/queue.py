@@ -291,7 +291,10 @@ class JobQueue:
                     "[QUEUE] Job %s completed in %dms", job_id, outcome.elapsed_ms,
                 )
                 return
-            if job_ref.attempts < job_ref.max_attempts:
+            blocked = (outcome.result or {}).get("error_type") in ("blocked", "captcha_required")
+            if blocked:
+                job_ref.result = outcome.result
+            if not blocked and job_ref.attempts < job_ref.max_attempts:
                 job_ref.status = JobStatus.RETRYING
                 logger.warning(
                     "[QUEUE] Job %s failed, scheduling retry (%d/%d)",
