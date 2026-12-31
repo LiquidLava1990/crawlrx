@@ -37,7 +37,7 @@ except ImportError:
         return None
 
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
@@ -151,12 +151,21 @@ app = FastAPI(
 register_exception_handlers(app)
 
 
+def _overall_health(enabled: List[str], solver_health: Dict[str, Any]) -> str:
+    """Summarize enabled solvers as healthy, degraded or unavailable."""
+    ready = sum(solver_health.get(name, {}).get("healthy") is True for name in enabled)
+    if not ready:
+        return "unavailable"
+    return "healthy" if ready == len(enabled) else "degraded"
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health_check() -> object:
     """Health check endpoint."""
     router = get_router()
     solver_health = await router.health_check()
-    return HealthResponse(status="healthy", solvers=solver_health)
+    enabled = [entry["type"] for entry in router.list_solvers() if entry["enabled"]]
+    return HealthResponse(status=_overall_health(enabled, solver_health), solvers=solver_health)
 
 
 def _build_detailed_solver(solver_info: Dict[str, Any], health_entry: Dict[str, Any]) -> Dict[str, Any]:
