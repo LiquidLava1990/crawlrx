@@ -84,7 +84,7 @@ param(
         foreach ($candidate in @(@('py', '-3'), @('python'), @('python3'))) {
             $command = Get-Command $candidate[0] -ErrorAction SilentlyContinue
             if (-not $command -or $command.Source -like '*\WindowsApps\*') { continue }
-            $probeArgs = @($candidate | Select-Object -Skip 1) + @('-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)')
+            $probeArgs = @($candidate | Select-Object -Skip 1) + @('-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)')
             try {
                 $ErrorActionPreference = 'Continue'
                 & $command.Source @probeArgs *> $null
@@ -118,14 +118,14 @@ param(
         $python = Find-Python
         if (-not $python) {
             if (Get-Command winget -ErrorAction SilentlyContinue) {
-                Write-Step 'Python 3.10+ not found; installing Python 3.12 with winget'
+                Write-Step 'Python 3.11+ not found; installing Python 3.12 with winget'
                 $ErrorActionPreference = 'Continue'
                 winget install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements
                 $ErrorActionPreference = 'Stop'
                 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
                 $python = Find-Python
             }
-            if (-not $python) { Stop-Install 'Python 3.10+ is required. Install it from https://www.python.org/downloads/ (tick "Add to PATH"), or re-run with -Docker.' }
+            if (-not $python) { Stop-Install 'Python 3.11+ is required. Install it from https://www.python.org/downloads/ (tick "Add to PATH"), or re-run with -Docker.' }
         }
         $pyExe = $python[0]; $pyArgs = @($python | Select-Object -Skip 1)
         Write-Step "Creating virtual environment in $Venv"

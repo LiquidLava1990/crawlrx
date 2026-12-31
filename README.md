@@ -43,7 +43,7 @@ curl -s http://127.0.0.1:7337/crawl -H "Content-Type: application/json" \
   -d '{"url": "https://example.com"}'
 ```
 
-Already have Python 3.10+? `pipx install "git+https://github.com/LiquidLava1990/crawlrx"`
+Already have Python 3.11+? `pipx install "git+https://github.com/LiquidLava1990/crawlrx"`
 then `crawlrx setup` (this downloads Chromium and checks your model).
 
 ## Environment checks and interaction challenges

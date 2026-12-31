@@ -9,7 +9,7 @@ description = "Self-hosted AI web scraper and crawler for local LLMs (Ollama, LM
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "CrawlRX contributors" }]
 keywords = [
     "web-scraping", "web-scraper", "web-crawler", "scraper", "crawler", "web-search", "searxng",
@@ -27,7 +27,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
