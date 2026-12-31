@@ -1,4 +1,5 @@
 import asyncio
+import pytest
 from unittest.mock import AsyncMock, Mock, patch
 
 from crawlrx.solver_service.botright_patches import apply_all_patches
@@ -29,6 +30,7 @@ def test_availability_tracks_lane_and_enabled_state():
 
 
 def test_recaptcha_bridge_drives_audio_challenge_without_reloading_page():
+    pytest.importorskip("botright", reason="needs the optional botright engine")
     from botright.modules import recaptcha_bridge as bridge
 
     async def check():

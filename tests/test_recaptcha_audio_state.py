@@ -5,7 +5,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from playwright.async_api import async_playwright
+
+pytest.importorskip("botright", reason="needs the optional botright engine")
 
 from crawlrx.solver_service.botright_patches import apply_all_patches
 

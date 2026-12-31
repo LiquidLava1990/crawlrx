@@ -93,7 +93,14 @@ solver = [
     "onnxruntime>=1.17",
     "PyYAML>=6.0",
 ]
-test = ["pytest>=8.0"]
+# Light solver dependencies the solver tests import; browser engines stay optional.
+test = [
+    "pytest>=8.0",
+    "aiohttp>=3.9",
+    "faster-whisper>=1.0",
+    "numpy>=1.26",
+    "opencv-python-headless>=4.9",
+]
 
 [project.scripts]
 crawlrx = "crawlrx.cli:main"

@@ -11,6 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
+pytest.importorskip("botright", reason="needs the optional botright engine")
+
 from crawlrx.solver_service.botright_patches import apply_all_patches
 
 apply_all_patches()

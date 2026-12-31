@@ -3,6 +3,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -53,6 +54,7 @@ class CamoufoxLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ['open', 'save', 'close', 'open', 'save', 'close'])
         self.assertIsNone(instance.page)
 
+    @unittest.skipUnless(find_spec('camoufox'), 'needs the optional camoufox engine')
     async def test_real_browser_page_cookies_and_close(self):
         with tempfile.TemporaryDirectory() as root:
             cookie_dir = Path(root)
